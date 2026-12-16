@@ -21,9 +21,8 @@ PYTHON="${OPENHOP_ADDON_PYTHON:-$(command -v python3)}"
 STABLE_SECONDS="${OPENHOP_ADDON_STABLE_SECONDS:-30}"
 MAX_RAPID_RESTARTS="${OPENHOP_ADDON_MAX_RAPID_RESTARTS:-3}"
 RESTART_DELAY="${OPENHOP_ADDON_RESTART_DELAY:-1}"
-STOP_TIMEOUT="${OPENHOP_ADDON_STOP_TIMEOUT:-8}"
 
-for integer_value in "${STABLE_SECONDS}" "${MAX_RAPID_RESTARTS}" "${STOP_TIMEOUT}"; do
+for integer_value in "${STABLE_SECONDS}" "${MAX_RAPID_RESTARTS}"; do
     case "${integer_value}" in
         ''|*[!0-9]*) fatal "lifecycle limits must be non-negative integers" ;;
     esac
@@ -46,6 +45,48 @@ done
 export PYTHONPATH
 
 mkdir -p "${CONFIG_DIR}" "${DATA_DIR}"
+
+# The Home Assistant Supervisor stores the add-on options in the add-on data
+# volume at /data, independently of the repeater storage directory.
+# The override also supports standalone wrapper tests.
+OPTIONS_FILE="${OPENHOP_ADDON_OPTIONS_FILE:-/data/options.json}"
+# Reserve five seconds for teardown outside the repeater. Clamp before
+# returning to the shell, where arithmetic has a platform-dependent range.
+STOP_TIMEOUT="$("${PYTHON}" -I -c '
+import json
+import sys
+
+path, override = sys.argv[1:]
+if override:
+    if not override.isascii() or not override.isdecimal():
+        sys.exit("stop timeout must be a positive integer")
+    digits = override.lstrip("0")
+    value = 295 if len(digits) > 3 else int(digits or "0")
+else:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            options = json.load(handle)
+    except FileNotFoundError:
+        options = {}
+    except (OSError, ValueError):
+        sys.exit("cannot read add-on options")
+    if not isinstance(options, dict):
+        sys.exit("add-on options must be an object")
+    value = options.get("stop_timeout", 8)
+
+if type(value) is not int or value < 1:
+    sys.exit("stop timeout must be a positive integer")
+print(min(value, 295))
+' "${OPTIONS_FILE}" "${OPENHOP_ADDON_STOP_TIMEOUT:-}")" || fatal "invalid stop timeout"
+
+# The repeater runtime compares the stop deadline the deployment grants it
+# against the budget its managed plugin shutdown needs. Declare the deadline
+# this add-on actually grants, so the runtime can detect an insufficient
+# budget and report it instead of truncating a plugin drain unnoticed.
+export OPENHOP_STOP_TIMEOUT_SECONDS="${STOP_TIMEOUT}"
+unset OPENHOP_MANAGER_STOP_TIMEOUT_SECONDS
+log "stop deadline granted to the repeater runtime: ${STOP_TIMEOUT}s"
+
 "${PYTHON}" "${CONFIG_HELPER}" bootstrap "${TEMPLATE_CONFIG_FILE}" "${CONFIG_FILE}"
 
 if [ "$(readlink "${RUNTIME_CONFIG_DIR}" 2>/dev/null || true)" != "${CONFIG_DIR}" ]; then

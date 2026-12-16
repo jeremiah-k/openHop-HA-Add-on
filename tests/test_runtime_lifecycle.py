@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -52,11 +53,14 @@ def base_env(root: Path, addon: str, package_root: Path) -> dict[str, str]:
         encoding="utf-8",
     )
     env = os.environ.copy()
+    env.pop("OPENHOP_ADDON_STOP_TIMEOUT", None)
+    env.pop("OPENHOP_ADDON_MAX_RAPID_RESTARTS", None)
     env.update(
         {
             "PYTHONPATH": str(package_root),
             "OPENHOP_ADDON_CONFIG_DIR": str(root / "config"),
             "OPENHOP_ADDON_DATA_DIR": str(root / "data"),
+            "OPENHOP_ADDON_OPTIONS_FILE": str(root / "supervisor/options.json"),
             "OPENHOP_ADDON_RUNTIME_CONFIG_DIR": str(root / "etc/openhop_repeater"),
             "OPENHOP_ADDON_TEMPLATE_CONFIG": str(template),
             "OPENHOP_ADDON_CONFIG_HELPER": str(helper),
@@ -73,6 +77,50 @@ class RuntimeLifecycleTests(unittest.TestCase):
     def test_channel_wrappers_are_identical(self) -> None:
         scripts = [ROOT / addon / "run.sh" for addon in ADDONS]
         self.assertEqual(scripts[0].read_bytes(), scripts[1].read_bytes())
+        self.assertIn(b"${OPENHOP_ADDON_OPTIONS_FILE:-/data/options.json}", scripts[0].read_bytes())
+
+    def test_stop_deadline_is_declared_to_the_runtime(self) -> None:
+        source = """
+            import os
+            from pathlib import Path
+
+            root = Path(os.environ["OPENHOP_TEST_ROOT"])
+            root.joinpath("deadline.env").write_text(
+                f"{os.environ.get('OPENHOP_STOP_TIMEOUT_SECONDS', '')}\\n"
+                f"{os.environ.get('OPENHOP_MANAGER_STOP_TIMEOUT_SECONDS', '')}\\n",
+                encoding="utf-8",
+            )
+            raise SystemExit(23)
+        """
+        for addon in ADDONS:
+            for granted, expected in (
+                ("8", "8"),
+                ("45", "45"),
+                ("300", "295"),
+                ("9" * 30, "295"),
+            ):
+                with self.subTest(addon=addon, granted=granted), tempfile.TemporaryDirectory() as temp_dir:
+                    root = Path(temp_dir)
+                    package_root = make_runtime(root, source)
+                    env = base_env(root, addon, package_root)
+                    if granted != "8":
+                        options_file = Path(env["OPENHOP_ADDON_OPTIONS_FILE"])
+                        options_file.parent.mkdir(parents=True, exist_ok=True)
+                        options_file.write_text(
+                            json.dumps({"stop_timeout": int(granted)}), encoding="utf-8"
+                        )
+                    result = subprocess.run(
+                        ["sh", str(ROOT / addon / "run.sh")], env=env,
+                        capture_output=True, text=True, timeout=15, check=False,
+                    )
+                    deadline = root / "deadline.env"
+                    self.assertTrue(deadline.exists(), result.stdout + result.stderr)
+                    self.assertEqual(
+                        deadline.read_text(encoding="utf-8").splitlines(),
+                        [expected, ""],
+                        result.stdout + result.stderr,
+                    )
+                    self.assertIn(f"stop deadline granted to the repeater runtime: {expected}s", result.stdout)
 
     def test_user_site_packages_are_visible_before_bootstrap(self) -> None:
         text = (ROOT / ADDONS[0] / "run.sh").read_text(encoding="utf-8")
