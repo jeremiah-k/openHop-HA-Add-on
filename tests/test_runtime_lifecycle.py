@@ -165,13 +165,13 @@ class RuntimeLifecycleTests(unittest.TestCase):
             import time
 
             root = pathlib.Path(os.environ["OPENHOP_TEST_ROOT"])
-            root.joinpath("child.pid").write_text(str(os.getpid()), encoding="utf-8")
 
             def stop(signum, frame):
                 root.joinpath("child.stopped").write_text(str(signum), encoding="utf-8")
                 raise SystemExit(0)
 
             signal.signal(signal.SIGTERM, stop)
+            root.joinpath("child.pid").write_text(str(os.getpid()), encoding="utf-8")
             while True:
                 time.sleep(1)
         """
@@ -204,6 +204,63 @@ class RuntimeLifecycleTests(unittest.TestCase):
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
 
+    def test_repeated_stop_does_not_interrupt_child_reaping(self) -> None:
+        source = """
+            import os
+            import signal
+            import time
+            from pathlib import Path
+
+            root = Path(os.environ["OPENHOP_TEST_ROOT"])
+            parent = os.getppid()
+            def stop(signum, frame):
+                root.joinpath("draining").touch()
+                while not root.joinpath("finish").exists():
+                    time.sleep(0.01)
+                if os.getppid() != parent:
+                    raise SystemExit(2)
+                root.joinpath("drained").touch()
+                raise SystemExit(0)
+
+            signal.signal(signal.SIGTERM, stop)
+            root.joinpath("child.pid").write_text(str(os.getpid()))
+            while True:
+                time.sleep(0.01)
+        """
+        for addon in ADDONS:
+            with self.subTest(addon=addon), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                package_root = make_runtime(root, source)
+                process = subprocess.Popen(
+                    ["sh", str(ROOT / addon / "run.sh")],
+                    env=base_env(root, addon, package_root),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                child_pid = None
+                try:
+                    wait_for_file(root / "child.pid", process)
+                    child_pid = int((root / "child.pid").read_text())
+                    process.send_signal(signal.SIGTERM)
+                    wait_for_file(root / "draining", process)
+                    process.send_signal(signal.SIGTERM)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.2)
+                    (root / "finish").touch()
+                    output, _ = process.communicate(timeout=10)
+                    self.assertEqual(process.returncode, 0, output)
+                    self.assertTrue((root / "drained").exists(), output)
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(child_pid, 0)
+                finally:
+                    (root / "finish").touch()
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGTERM)
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=5)
+
     def test_unresponsive_child_is_killed_before_supervisor_timeout(self) -> None:
         child_source = """
             import os
@@ -212,17 +269,19 @@ class RuntimeLifecycleTests(unittest.TestCase):
             import time
 
             root = pathlib.Path(os.environ["OPENHOP_TEST_ROOT"])
-            root.joinpath("child.pid").write_text(str(os.getpid()), encoding="utf-8")
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            root.joinpath("child.pid").write_text(str(os.getpid()), encoding="utf-8")
             while True:
                 time.sleep(1)
         """
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             package_root = make_runtime(root, child_source)
+            env = base_env(root, ADDONS[0], package_root)
+            env["OPENHOP_ADDON_STOP_TIMEOUT"] = "1"
             process = subprocess.Popen(
                 ["sh", str(ROOT / ADDONS[0] / "run.sh")],
-                env=base_env(root, ADDONS[0], package_root),
+                env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -243,7 +302,8 @@ class RuntimeLifecycleTests(unittest.TestCase):
                     except ProcessLookupError:
                         pass
 
-            self.assertEqual(process.returncode, 0, output)
+            self.assertEqual(process.returncode, 1, output)
+            self.assertIn("exceeded stop deadline", output)
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
 
@@ -296,19 +356,27 @@ class RuntimeLifecycleTests(unittest.TestCase):
             package_root = make_runtime(root, child_source)
             env = base_env(root, ADDONS[0], package_root)
             env["OPENHOP_ADDON_RESTART_DELAY"] = "3"
+            output_path = root / "wrapper.log"
+            log_file = output_path.open("w")
+            self.addCleanup(log_file.close)
             process = subprocess.Popen(
                 ["sh", str(ROOT / ADDONS[0] / "run.sh")],
                 env=env,
-                stdout=subprocess.PIPE,
+                stdout=log_file,
                 stderr=subprocess.STDOUT,
                 text=True,
             )
             child_pid = 0
             try:
                 wait_for_file(root / "starts", process)
-                time.sleep(0.2)
+                deadline = time.monotonic() + 10
+                while "repeater requested a restart" not in output_path.read_text():
+                    self.assertIsNone(process.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
                 process.send_signal(signal.SIGTERM)
-                output, _ = process.communicate(timeout=4)
+                process.wait(timeout=4)
+                output = output_path.read_text()
                 if (root / "child.pid").exists():
                     child_pid = int((root / "child.pid").read_text(encoding="utf-8"))
             finally:

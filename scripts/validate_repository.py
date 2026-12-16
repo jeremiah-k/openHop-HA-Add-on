@@ -109,9 +109,9 @@ def validate_addon(name: str, expected: dict[str, str]) -> None:
     for fragment in (
         "config_bootstrap.py",
         "OPENHOP_ADDON_MAX_RAPID_RESTARTS",
-        "forward_stop",
+        "request_stop",
         "rapid restart limit",
-        '"${PYTHON}" -m "${RUNTIME_MODULE}"',
+        '[sys.executable, "-m", module, "--config", config]',
         "repeater.plugins.container_supervisor",
         'else "repeater.main"',
     ):
