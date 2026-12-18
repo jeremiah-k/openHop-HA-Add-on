@@ -78,6 +78,11 @@ and persistent repeater data are captured while the process is stopped. The
 startup wrapper forwards stop signals to openHop Repeater, waits for it to exit,
 and bounds repeated clean restart requests to avoid a rapid restart loop.
 
+The add-on's `stop_timeout` option grants the repeater 1–295 seconds to
+stop. It defaults to 8 seconds. For managed service plugins, set it to
+cover the repeater's shutdown requirement. Home Assistant grants the
+wrapper up to 300 seconds, leaving at least 5 seconds for outer teardown.
+
 ## Raspberry Pi Host Setup
 
 If you are using an SX1262 or other local Pi-attached hardware, enable the
